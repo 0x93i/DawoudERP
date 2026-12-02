@@ -304,4 +304,167 @@ public class WarehouseDAO {
         }
         return -1;
     }
+
+    /** سطر واحد في تفصيل "مديون لمخزن كام" — المخزن اللي بعت البضاعة + إجمالي تكلفتها لسه مش متسددة. */
+    public record TransferDebtRow(String fromWarehouseName, double amount) {}
+
+    /**
+     * إجمالي الفلوس "على" المخزن ده (مش رصيد خزنته — ده حساب تاني تمامًا):
+     *   - supplierDebt: إجمالي اللي لسه متسددش لموردي المخزن ده (مجموع كل
+     *     مورد لوحده لو رصيده سالب، يعني عم داود لسه مديون له؛ من غير ما
+     *     نقاص منها أي رصيد موجب لمورد تاني، عشان الرقم يفضل واضح = "اللي
+     *     لسه واجب علينا"، مش صافي مقاص).
+     *   - transferDebt: إجمالي تكلفة البضاعة (purchase + تكاليف تشغيل)
+     *     اللي اتنقلت للمخزن ده من مخازن تانية (warehouse_transfers)، ولسه
+     *     مفيش طريقة تسديد مسجلة في البرنامج، فالرقم ده إجمالي تاريخي
+     *     للعرض بس دلوقتي، مديون بيه المخزن المرسِل نفسه (مش عم داود).
+     */
+    public static WarehouseDebt getWarehouseDebt(int warehouseId) {
+        double supplierDebt = 0;
+        List<Integer> supplierIds = new ArrayList<>();
+        try (Connection conn = DatabaseManager_online.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(
+                     "SELECT supplier_id FROM warehouse_suppliers WHERE warehouse_id = ?")) {
+            stmt.setInt(1, warehouseId);
+            ResultSet rs = stmt.executeQuery();
+            while (rs.next()) supplierIds.add(rs.getInt("supplier_id"));
+        } catch (SQLException e) {
+            System.err.println("Error: " + e.getMessage());
+        }
+        for (int supplierId : supplierIds) {
+            double balance = SupplierDAO.getSupplierBalance(supplierId);
+            if (balance < 0) supplierDebt += -balance;
+        }
+
+        double transferDebt = 0;
+        List<TransferDebtRow> breakdown = new ArrayList<>();
+        String sql = "SELECT w.name AS from_name, COALESCE(SUM(t.landed_total), 0) AS total " +
+                "FROM warehouse_transfers t JOIN warehouses w ON w.id = t.from_warehouse_id " +
+                "WHERE t.to_warehouse_id = ? GROUP BY w.name ORDER BY w.name";
+        try (Connection conn = DatabaseManager_online.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setInt(1, warehouseId);
+            ResultSet rs = stmt.executeQuery();
+            while (rs.next()) {
+                double amount = rs.getDouble("total");
+                transferDebt += amount;
+                breakdown.add(new TransferDebtRow(rs.getString("from_name"), amount));
+            }
+        } catch (SQLException e) {
+            System.err.println("Error: " + e.getMessage());
+        }
+
+        return new WarehouseDebt(supplierDebt, transferDebt, breakdown);
+    }
+
+    public record WarehouseDebt(double supplierDebt, double transferDebt, List<TransferDebtRow> transferBreakdown) {
+        public double total() { return supplierDebt + transferDebt; }
+    }
+
+    /**
+     * "السجلات" الموحدة لمخزن معيّن: بتجمع كل حركات البضاعة اللي حصلت
+     * عليه في جدول واحد مرتب بالتاريخ (الأحدث الأول) — دخول بضاعة من
+     * مورد (warehouse_stock_entries)، خروج بضاعة (warehouse_stock_exits)،
+     * ونقل بضاعة بين المخازن سواء وارد للمخزن ده أو صادر منه
+     * (warehouse_transfers). كل سطر بييجي كـ HistoryTable.Row جاهز
+     * للعرض مباشرة في مكون HistoryTable الموجود.
+     */
+    public static List<com.daoud.ui.HistoryTable.Row> getWarehouseHistory(int warehouseId) {
+        List<com.daoud.ui.HistoryTable.Row> rows = new ArrayList<>();
+
+        // ── دخول بضاعة من مورد ──
+        String entriesSql = "SELECT e.entry_date, e.total_weight, s.name AS supplier_name " +
+                "FROM warehouse_stock_entries e LEFT JOIN suppliers s ON s.id = e.supplier_id " +
+                "WHERE e.warehouse_id = ?";
+        try (Connection conn = DatabaseManager_online.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(entriesSql)) {
+            stmt.setInt(1, warehouseId);
+            ResultSet rs = stmt.executeQuery();
+            while (rs.next()) {
+                String date = String.valueOf(rs.getDate("entry_date"));
+                String supplierName = rs.getString("supplier_name");
+                rows.add(new com.daoud.ui.HistoryTable.Row("دخول",
+                        date, "دخول",
+                        "من المورد: " + (supplierName != null ? supplierName : "—"),
+                        String.format("%.0f", rs.getDouble("total_weight")),
+                        "—"));
+            }
+        } catch (SQLException e) {
+            System.err.println("Error: " + e.getMessage());
+        }
+
+        // ── خروج بضاعة ──
+        String exitsSql = "SELECT exit_date, weight_green, weight_colored, weight_white, weight_waste, " +
+                "destination, exit_value FROM warehouse_stock_exits WHERE warehouse_id = ?";
+        try (Connection conn = DatabaseManager_online.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(exitsSql)) {
+            stmt.setInt(1, warehouseId);
+            ResultSet rs = stmt.executeQuery();
+            while (rs.next()) {
+                String date = String.valueOf(rs.getDate("exit_date"));
+                double totalKg = rs.getDouble("weight_green") + rs.getDouble("weight_colored")
+                        + rs.getDouble("weight_white") + rs.getDouble("weight_waste");
+                String destination = rs.getString("destination");
+                rows.add(new com.daoud.ui.HistoryTable.Row("خروج",
+                        date, "خروج",
+                        "إلى: " + (destination != null ? destination : "—"),
+                        String.format("%.0f", totalKg),
+                        String.format("%.0f", rs.getDouble("exit_value"))));
+            }
+        } catch (SQLException e) {
+            System.err.println("Error: " + e.getMessage());
+        }
+
+        // ── نقل بضاعة وارد (من مخازن تانية للمخزن ده) ──
+        String incomingSql = "SELECT t.transfer_date, t.weight_green, t.weight_colored, t.weight_white, " +
+                "t.weight_waste, t.landed_total, w.name AS from_name " +
+                "FROM warehouse_transfers t JOIN warehouses w ON w.id = t.from_warehouse_id " +
+                "WHERE t.to_warehouse_id = ?";
+        try (Connection conn = DatabaseManager_online.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(incomingSql)) {
+            stmt.setInt(1, warehouseId);
+            ResultSet rs = stmt.executeQuery();
+            while (rs.next()) {
+                String date = String.valueOf(rs.getDate("transfer_date"));
+                double totalKg = rs.getDouble("weight_green") + rs.getDouble("weight_colored")
+                        + rs.getDouble("weight_white") + rs.getDouble("weight_waste");
+                rows.add(new com.daoud.ui.HistoryTable.Row("نقل وارد",
+                        date, "نقل وارد",
+                        "من مخزن: " + rs.getString("from_name"),
+                        String.format("%.0f", totalKg),
+                        String.format("%.0f", rs.getDouble("landed_total"))));
+            }
+        } catch (SQLException e) {
+            System.err.println("Error: " + e.getMessage());
+        }
+
+        // ── نقل بضاعة صادر (من المخزن ده لمخازن تانية) ──
+        String outgoingSql = "SELECT t.transfer_date, t.weight_green, t.weight_colored, t.weight_white, " +
+                "t.weight_waste, t.landed_total, w.name AS to_name " +
+                "FROM warehouse_transfers t JOIN warehouses w ON w.id = t.to_warehouse_id " +
+                "WHERE t.from_warehouse_id = ?";
+        try (Connection conn = DatabaseManager_online.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(outgoingSql)) {
+            stmt.setInt(1, warehouseId);
+            ResultSet rs = stmt.executeQuery();
+            while (rs.next()) {
+                String date = String.valueOf(rs.getDate("transfer_date"));
+                double totalKg = rs.getDouble("weight_green") + rs.getDouble("weight_colored")
+                        + rs.getDouble("weight_white") + rs.getDouble("weight_waste");
+                rows.add(new com.daoud.ui.HistoryTable.Row("نقل صادر",
+                        date, "نقل صادر",
+                        "إلى مخزن: " + rs.getString("to_name"),
+                        String.format("%.0f", totalKg),
+                        String.format("%.0f", rs.getDouble("landed_total"))));
+            }
+        } catch (SQLException e) {
+            System.err.println("Error: " + e.getMessage());
+        }
+
+        // ترتيب تنازلي بالتاريخ (الأحدث أولاً) — صيغة التاريخ yyyy-mm-dd
+        // فبيترتب صح نصيًا من غير ما نحتاج نحوله لـ LocalDate.
+        rows.sort((a, b) -> b.values[0].compareTo(a.values[0]));
+
+        return rows;
+    }
 }

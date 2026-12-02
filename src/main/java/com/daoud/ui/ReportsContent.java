@@ -1,6 +1,8 @@
 package com.daoud.ui;
 
+import com.daoud.dao.CapitalDAO;
 import com.daoud.dao.FactoryDAO;
+import com.daoud.dao.ProfitDAO;
 import com.daoud.dao.SupplierDAO;
 import com.daoud.model.Factory;
 import com.daoud.model.ReportRow;
@@ -19,6 +21,7 @@ import java.io.File;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -30,6 +33,12 @@ import java.util.List;
 public class ReportsContent {
 
     public static Node build(int userId, String username, String role) {
+
+        // ── معرفة رأس المال (ميزان مراجعة مبسّط) ──
+        VBox capitalCard = buildCapitalCard();
+
+        // ── الأرباح والمصروفات الشهرية ──
+        VBox profitCard = buildProfitCard();
 
         RadioButton factoryRadio = new RadioButton("تقرير مصنع");
         RadioButton supplierRadio = new RadioButton("تقرير مورد");
@@ -157,7 +166,192 @@ public class ReportsContent {
                 viewMsg
         );
 
-        return new VBox(12, filtersCard, reportCard);
+        return new VBox(12, capitalCard, profitCard, filtersCard, reportCard);
+    }
+
+    // ── الأرباح والمصروفات الشهرية: إيراد المصانع (نقدي) ناقص كل التكاليف
+    // (مشتريات الموردين + نقل البضاعة بين المخازن + مرتبات العمال + المصاريف
+    // العامة) لشهر واحد بيختاره المستخدم من قائمة. ──
+    private static VBox buildProfitCard() {
+        VBox card = new VBox(10);
+        card.getStyleClass().add("card");
+        card.setMaxWidth(Double.MAX_VALUE);
+        Label title = new Label("الأرباح والمصروفات الشهرية"); title.getStyleClass().add("card-title");
+
+        ComboBox<YearMonth> monthCombo = new ComboBox<>();
+        monthCombo.setMaxWidth(Double.MAX_VALUE);
+        List<YearMonth> months = new ArrayList<>();
+        YearMonth current = YearMonth.now();
+        for (int i = 0; i < 24; i++) months.add(current.minusMonths(i));
+        monthCombo.setItems(javafx.collections.FXCollections.observableArrayList(months));
+        monthCombo.setConverter(new javafx.util.StringConverter<>() {
+            @Override public String toString(YearMonth ym) {
+                return ym == null ? "" : String.format("%02d/%d", ym.getMonthValue(), ym.getYear());
+            }
+            @Override public YearMonth fromString(String s) { return null; }
+        });
+        monthCombo.setValue(current);
+
+        Button viewProfitBtn = new Button("عرض"); viewProfitBtn.getStyleClass().add("btn-primary");
+        Label profitMsg = new Label("");
+
+        VBox statsBox = new VBox(10);
+        Label loadingLbl = new Label("جاري التحميل...");
+        loadingLbl.setStyle("-fx-text-fill: #888780; -fx-font-size: 12px;");
+        statsBox.getChildren().add(loadingLbl);
+
+        Runnable[] reload = {null};
+        reload[0] = () -> {
+            YearMonth month = monthCombo.getValue();
+            if (month == null) { profitMsg.setText("اختار الشهر"); return; }
+            profitMsg.setText("جاري التحميل...");
+            AsyncHelper.run(
+                    () -> ProfitDAO.getMonthlyProfit(month),
+                    data -> { profitMsg.setText(""); renderProfitStats(statsBox, data); },
+                    error -> profitMsg.setText("حصل خطأ في تحميل البيانات"),
+                    viewProfitBtn
+            );
+        };
+        viewProfitBtn.setOnAction(e -> reload[0].run());
+        reload[0].run();
+
+        card.getChildren().addAll(
+                title,
+                new HBox(10, new VBox(4, new Label("الشهر:"), monthCombo), viewProfitBtn),
+                profitMsg,
+                statsBox
+        );
+        return card;
+    }
+
+    private static void renderProfitStats(VBox statsBox, ProfitDAO.MonthlyProfit data) {
+        statsBox.getChildren().clear();
+
+        HBox row1 = new HBox(12);
+        row1.getChildren().addAll(
+                capitalStatBox("الإيراد (من المصانع)", data.revenue()),
+                capitalStatBox("تكلفة البضاعة (للموردين)", data.cogs()),
+                capitalStatBox("مرتبات/سحب العمال", data.workerCosts())
+        );
+        row1.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+
+        HBox row2 = new HBox(12);
+        row2.getChildren().addAll(
+                capitalStatBox("مصاريف عامة", data.generalExpenses()),
+                capitalStatBox("إجمالي المصروفات", data.totalExpenses())
+        );
+        row2.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+
+        VBox netBox = new VBox(4);
+        netBox.setMaxWidth(Double.MAX_VALUE);
+        boolean positive = data.netProfit() >= 0;
+        netBox.setStyle("-fx-background-color: " + (positive ? "#eaf6ec" : "#fbeaea") + "; -fx-padding: 12 14; -fx-background-radius: 8;");
+        Label netTitle = new Label("صافي الربح");
+        netTitle.setStyle("-fx-font-size: 12px; -fx-text-fill: #5f5e5a;");
+        Label netValue = new Label(String.format("%.0f جنيه", data.netProfit()));
+        netValue.setStyle("-fx-font-size: 20px; -fx-font-weight: bold; -fx-text-fill: " + (positive ? "#1e7a34" : "#A32D2D") + ";");
+        netBox.getChildren().addAll(netTitle, netValue);
+
+        // ── مقارنة رأس المال: رصيد بداية الشهر مقابل رصيد نهايته، عشان
+        // نعرف هل في نمو حقيقي في رأس المال (مش بس حركة كاش) ولا لأ. ──
+        Label compareTitle = new Label("رأس المال: بداية الشهر مقابل نهايته");
+        compareTitle.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: #5f5e5a; -fx-padding: 6 0 0 0;");
+
+        HBox row3 = new HBox(12);
+        row3.getChildren().addAll(
+                capitalStatBox("رصيد بداية الشهر", data.openingCapital()),
+                capitalStatBox("رصيد نهاية الشهر", data.closingCapital())
+        );
+        row3.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+
+        VBox changeBox = new VBox(4);
+        changeBox.setMaxWidth(Double.MAX_VALUE);
+        boolean grew = data.capitalChange() >= 0;
+        changeBox.setStyle("-fx-background-color: " + (grew ? "#eaf6ec" : "#fbeaea") + "; -fx-padding: 12 14; -fx-background-radius: 8;");
+        Label changeTitle = new Label("التغيّر في رأس المال خلال الشهر (النمو الحقيقي)");
+        changeTitle.setStyle("-fx-font-size: 12px; -fx-text-fill: #5f5e5a;");
+        Label changeValue = new Label(String.format("%.0f جنيه", data.capitalChange()));
+        changeValue.setStyle("-fx-font-size: 20px; -fx-font-weight: bold; -fx-text-fill: " + (grew ? "#1e7a34" : "#A32D2D") + ";");
+        changeBox.getChildren().addAll(changeTitle, changeValue);
+
+        statsBox.getChildren().addAll(row1, row2, netBox, compareTitle, row3, changeBox);
+    }
+
+    // ── معرفة رأس المال: 4 بنود منفصلة (مش مجموعين في رقم نهائي) ──
+    private static VBox buildCapitalCard() {
+        VBox card = new VBox(10);
+        card.getStyleClass().add("card");
+        card.setMaxWidth(Double.MAX_VALUE);
+        Label title = new Label("معرفة رأس المال"); title.getStyleClass().add("card-title");
+
+        VBox statsBox = new VBox(10);
+        Label loadingLbl = new Label("جاري التحميل...");
+        loadingLbl.setStyle("-fx-text-fill: #888780; -fx-font-size: 12px;");
+        statsBox.getChildren().add(loadingLbl);
+
+        // فلتر فترة المصاريف بس (باقي البنود رصيد اللحظة الحالية، مفيهاش فلترة فترة)
+        DatePicker expFrom = new DatePicker(LocalDate.now().withDayOfMonth(1));
+        DatePicker expTo = new DatePicker(LocalDate.now());
+        expFrom.setMaxWidth(Double.MAX_VALUE);
+        expTo.setMaxWidth(Double.MAX_VALUE);
+        Button refreshBtn = new Button("تحديث"); refreshBtn.getStyleClass().add("btn-primary");
+        Label capMsg = new Label("");
+
+        Runnable[] reload = {null};
+        reload[0] = () -> {
+            LocalDate from = expFrom.getValue();
+            LocalDate to = expTo.getValue();
+            if (from == null || to == null) { capMsg.setText("حدد فترة المصاريف (من - لحد)"); return; }
+            if (from.isAfter(to)) { capMsg.setText("تاريخ \"من\" لازم يكون قبل تاريخ \"لحد\""); return; }
+            capMsg.setText("جاري التحميل...");
+            AsyncHelper.run(
+                    () -> CapitalDAO.getSummary(from, to),
+                    data -> {
+                        capMsg.setText("");
+                        renderCapitalStats(statsBox, data);
+                    },
+                    error -> capMsg.setText("حصل خطأ في تحميل البيانات"),
+                    refreshBtn
+            );
+        };
+        refreshBtn.setOnAction(e -> reload[0].run());
+        reload[0].run();
+
+        card.getChildren().addAll(
+                title,
+                statsBox,
+                new HBox(10,
+                        new VBox(4, new Label("المصاريف من تاريخ:"), expFrom),
+                        new VBox(4, new Label("لحد تاريخ:"), expTo),
+                        refreshBtn),
+                capMsg
+        );
+        return card;
+    }
+
+    private static void renderCapitalStats(VBox statsBox, CapitalDAO.CapitalSummary data) {
+        statsBox.getChildren().clear();
+        HBox row = new HBox(12);
+        row.getChildren().addAll(
+                capitalStatBox("الفلوس عند المصانع", data.factoryReceivables()),
+                capitalStatBox("النقدية معانا", data.cashOnHand()),
+                capitalStatBox("المستحق للموردين", data.supplierPayables()),
+                capitalStatBox("المصاريف (في الفترة)", data.expenses())
+        );
+        row.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+        statsBox.getChildren().add(row);
+    }
+
+    private static VBox capitalStatBox(String title, double value) {
+        VBox box = new VBox(4);
+        box.setMaxWidth(Double.MAX_VALUE);
+        box.setStyle("-fx-background-color: #f5f5f3; -fx-padding: 10 14; -fx-background-radius: 8;");
+        Label titleLbl = new Label(title);
+        titleLbl.setStyle("-fx-font-size: 11px; -fx-text-fill: #888780;");
+        Label valueLbl = new Label(String.format("%.0f جنيه", value));
+        valueLbl.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #1a1a18;");
+        box.getChildren().addAll(titleLbl, valueLbl);
+        return box;
     }
 
     private static HBox buildReportHeader(boolean isFactory) {

@@ -33,6 +33,30 @@ public class WarehouseDetailContent {
         stockCard.getChildren().addAll(stockTitle, stockLoading);
         refreshStockCard(stockCard, warehouse.getId());
 
+        // ── الفلوس المستحقة على المخزن ──
+        // ده حساب مستقل تمامًا عن خزنة المخزن: إجمالي ديون موردين المخزن
+        // ده اللي لسه ما اتسددتش + تكلفة البضاعة المنقولة له من مخازن
+        // تانية ولسه ما اتسددتش (مديون بيها المخزن المرسِل نفسه). للعرض
+        // بس دلوقتي، مفيش طريقة تسوية/سداد مسجلة في البرنامج.
+        VBox debtCard = new VBox(10);
+        debtCard.getStyleClass().add("card");
+        debtCard.setMaxWidth(Double.MAX_VALUE);
+        Label debtTitle = new Label("الفلوس المستحقة على المخزن"); debtTitle.getStyleClass().add("card-title");
+        Label debtLoading = new Label("جاري التحميل...");
+        debtLoading.setStyle("-fx-text-fill: #888780; -fx-font-size: 12px;");
+        debtCard.getChildren().addAll(debtTitle, debtLoading);
+        refreshDebtCard(debtCard, warehouse.getId());
+
+        // ── السجلات (دخول/خروج/نقل بضاعة) ──
+        VBox recordsCard = new VBox(10);
+        recordsCard.getStyleClass().add("card");
+        recordsCard.setMaxWidth(Double.MAX_VALUE);
+        Label recordsTitle = new Label("السجلات"); recordsTitle.getStyleClass().add("card-title");
+        Label recordsLoading = new Label("جاري التحميل...");
+        recordsLoading.setStyle("-fx-text-fill: #888780; -fx-font-size: 12px;");
+        recordsCard.getChildren().addAll(recordsTitle, recordsLoading);
+        refreshRecordsCard(recordsCard, warehouse.getId());
+
         // ── قائمة الموردين ──
         ListView<Supplier> suppliersList = new ListView<>();
         suppliersList.setPrefHeight(300);
@@ -163,6 +187,8 @@ public class WarehouseDetailContent {
                             totalLabel.setText("الإجمالي: —");
                             entryMsg.setText("تم ✓");
                             refreshStockCard(stockCard, warehouse.getId());
+                            refreshDebtCard(debtCard, warehouse.getId());
+                            refreshRecordsCard(recordsCard, warehouse.getId());
                         },
                         error -> entryMsg.setText("خطأ: " + (error != null ? error.getMessage() : "")),
                         saveEntryBtn
@@ -357,6 +383,7 @@ public class WarehouseDetailContent {
                                         exitValueLabel.setText("قيمة الشراء: —");
                                         exitMsg.setText("تم تسجيل الشحنة ✓");
                                         refreshStockCard(stockCard, warehouse.getId());
+                                        refreshRecordsCard(recordsCard, warehouse.getId());
                                         ((Stage) saveShipBtn.getScene().getWindow()).close();
                                     },
                                     error -> shipErr.setText("خطأ: " + (error != null ? error.getMessage() : "")),
@@ -458,6 +485,7 @@ public class WarehouseDetailContent {
                                     exitValueLabel.setText("قيمة الشراء: —");
                                     exitMsg.setText("تم تسجيل النقل ✓");
                                     refreshStockCard(stockCard, warehouse.getId());
+                                    refreshRecordsCard(recordsCard, warehouse.getId());
                                     ((Stage) saveTransferBtn.getScene().getWindow()).close();
                                 },
                                 error -> transferErr.setText("خطأ: " + (error != null ? error.getMessage() : "")),
@@ -514,6 +542,7 @@ public class WarehouseDetailContent {
                             exitValueLabel.setText("قيمة الشراء: —");
                             exitMsg.setText("تم ✓");
                             refreshStockCard(stockCard, warehouse.getId());
+                            refreshRecordsCard(recordsCard, warehouse.getId());
                         },
                         error -> exitMsg.setText("خطأ: " + (error != null ? error.getMessage() : "")),
                         saveExitBtn
@@ -602,7 +631,7 @@ public class WarehouseDetailContent {
         entryCard.setMaxWidth(Double.MAX_VALUE);
         exitCard.setMaxWidth(Double.MAX_VALUE);
 
-        VBox content = new VBox(12, backBtn, stockCard, mainRow, suppliersCard);
+        VBox content = new VBox(12, backBtn, stockCard, debtCard, mainRow, suppliersCard, recordsCard);
         content.setMaxWidth(Double.MAX_VALUE);
         VBox.setVgrow(content, Priority.ALWAYS);
         VBox.setVgrow(suppliersCard, Priority.ALWAYS);
@@ -688,6 +717,68 @@ public class WarehouseDetailContent {
         });
 
         dialog.show();
+    }
+
+    private static void refreshDebtCard(VBox card, int warehouseId) {
+        AsyncHelper.run(
+                () -> WarehouseDAO.getWarehouseDebt(warehouseId),
+                data -> renderDebtCard(card, data),
+                error -> {
+                    card.getChildren().clear();
+                    Label title = new Label("الفلوس المستحقة على المخزن"); title.getStyleClass().add("card-title");
+                    card.getChildren().addAll(title, new Label("خطأ في تحميل البيانات"));
+                }
+        );
+    }
+
+    private static void renderDebtCard(VBox card, WarehouseDAO.WarehouseDebt data) {
+        card.getChildren().clear();
+        Label title = new Label("الفلوس المستحقة على المخزن"); title.getStyleClass().add("card-title");
+        card.getChildren().add(title);
+
+        HBox statsRow = new HBox(12);
+        statsRow.getChildren().addAll(
+                statBox("إجمالي المستحق", String.format("%.0f", data.total()), "جنيه"),
+                statBox("ديون للموردين", String.format("%.0f", data.supplierDebt()), "جنيه"),
+                statBox("نقل بضاعة من مخازن تانية", String.format("%.0f", data.transferDebt()), "جنيه")
+        );
+        statsRow.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+        card.getChildren().add(statsRow);
+
+        if (!data.transferBreakdown().isEmpty()) {
+            Label breakdownTitle = new Label("تفصيل النقل حسب المخزن المرسِل:");
+            breakdownTitle.setStyle("-fx-font-size: 12px; -fx-text-fill: #888780; -fx-padding: 6 0 0 0;");
+            card.getChildren().add(breakdownTitle);
+            for (WarehouseDAO.TransferDebtRow row : data.transferBreakdown()) {
+                Label rowLbl = new Label(String.format("مستحق لمخزن %s: %.0f جنيه", row.fromWarehouseName(), row.amount()));
+                rowLbl.setStyle("-fx-font-size: 12px; -fx-text-fill: #1a1a18;");
+                card.getChildren().add(rowLbl);
+            }
+        }
+    }
+
+    private static void refreshRecordsCard(VBox card, int warehouseId) {
+        AsyncHelper.run(
+                () -> WarehouseDAO.getWarehouseHistory(warehouseId),
+                data -> renderRecordsCard(card, data),
+                error -> {
+                    card.getChildren().clear();
+                    Label title = new Label("السجلات"); title.getStyleClass().add("card-title");
+                    card.getChildren().addAll(title, new Label("خطأ في تحميل البيانات"));
+                }
+        );
+    }
+
+    private static void renderRecordsCard(VBox card, List<HistoryTable.Row> rows) {
+        card.getChildren().clear();
+        Label title = new Label("السجلات"); title.getStyleClass().add("card-title");
+        card.getChildren().add(title);
+
+        String[] headers = {"التاريخ", "النوع", "التفاصيل", "الكمية (كيلو)", "القيمة (جنيه)"};
+        double[] widths = {95, 85, 260, 120, 120};
+        String[] filterTypes = {"دخول", "خروج", "نقل وارد", "نقل صادر"};
+
+        card.getChildren().add(HistoryTable.build(headers, widths, rows, filterTypes));
     }
 
     private static void refreshStockCard(VBox card, int warehouseId) {

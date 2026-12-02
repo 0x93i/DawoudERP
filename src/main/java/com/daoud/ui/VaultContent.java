@@ -195,6 +195,7 @@ public class VaultContent {
             String category;
             Factory sourceFactory = null;
             Supplier targetSupplier = null;
+            Worker targetWorker = null;
 
             if (isOut) {
                 String t = targetTypeCombo.getValue();
@@ -205,6 +206,7 @@ public class VaultContent {
                     category = "مورد: " + supplierCombo.getValue().getName();
                 } else if (t.equals("عامل")) {
                     if (workerCombo.getValue() == null) { saveMsg.setText("اختار العامل"); return; }
+                    targetWorker = workerCombo.getValue();
                     category = "عامل: " + workerCombo.getValue().getName();
                 } else {
                     if (expenseDetailsField.getText().trim().isEmpty()) { saveMsg.setText("اكتب تفاصيل المصروف"); return; }
@@ -230,6 +232,7 @@ public class VaultContent {
             final boolean finalIsOut = isOut;
             final Factory finalSourceFactory = sourceFactory;
             final Supplier finalTargetSupplier = targetSupplier;
+            final Worker finalTargetWorker = targetWorker;
             final String direction = isOut ? "out" : "in";
             final String paymentType = switch (paymentCombo.getValue()) {
                 case "بنك" -> "bank"; case "محفظة" -> "wallet"; case "شيك" -> "check"; default -> "cash";
@@ -273,6 +276,12 @@ public class VaultContent {
                                 stmt.setString(5, notes);
                                 stmt.executeUpdate();
                             }
+                        }
+                        // لو الخروج ده سحب لعامل، بنسجله كمان في worker_withdrawals
+                        // عشان يظهر في سجل معاملات العامل نفسه (بالظبط زي لو كان
+                        // اتسجل من صفحة العامل مباشرة) — زي ما بالظبط بنعمل مع المورد.
+                        if (finalTargetWorker != null) {
+                            com.daoud.dao.WorkerDAO.addWithdrawal(finalTargetWorker.getId(), amount, paymentLabel, userId, notes);
                         }
                         return "OK";
                     },

@@ -12,7 +12,9 @@ import javafx.scene.layout.*;
 import javafx.stage.Stage;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class WarehousesContent {
 
@@ -93,15 +95,55 @@ public class WarehousesContent {
     private static void refreshList(ListView<Warehouse> listView, int userId, String role) {
         AsyncHelper.run(
                 () -> {
+                    List<Warehouse> warehouses;
                     if (role.equals("admin")) {
-                        return WarehouseDAO.getAllWarehouses();
+                        warehouses = WarehouseDAO.getAllWarehouses();
+                    } else {
+                        warehouses = new ArrayList<>();
+                        Warehouse w = WarehouseDAO.getWarehouseByManager(userId);
+                        if (w != null) warehouses.add(w);
                     }
-                    List<Warehouse> list = new ArrayList<>();
-                    Warehouse w = WarehouseDAO.getWarehouseByManager(userId);
-                    if (w != null) list.add(w);
-                    return list;
+                    // الفلوس المستحقة على كل مخزن (ديون موردينه + تكلفة بضاعة
+                    // منقولة له من مخازن تانية ولسه مسددهاش) — بتتحمل مع
+                    // القائمة مرة واحدة عشان تتعرض جنب كل مخزن في الليستة.
+                    Map<Integer, WarehouseDAO.WarehouseDebt> debts = new HashMap<>();
+                    for (Warehouse w : warehouses) debts.put(w.getId(), WarehouseDAO.getWarehouseDebt(w.getId()));
+                    return new Object[]{warehouses, debts};
                 },
-                warehouses -> listView.setItems(FXCollections.observableArrayList(warehouses)),
+                result -> {
+                    @SuppressWarnings("unchecked")
+                    List<Warehouse> warehouses = (List<Warehouse>) result[0];
+                    @SuppressWarnings("unchecked")
+                    Map<Integer, WarehouseDAO.WarehouseDebt> debts = (Map<Integer, WarehouseDAO.WarehouseDebt>) result[1];
+
+                    listView.setCellFactory(lv -> new ListCell<>() {
+                        @Override
+                        protected void updateItem(Warehouse item, boolean empty) {
+                            super.updateItem(item, empty);
+                            if (empty || item == null) {
+                                setText(null);
+                                setGraphic(null);
+                                return;
+                            }
+                            WarehouseDAO.WarehouseDebt d = debts.get(item.getId());
+                            double total = d != null ? d.total() : 0;
+
+                            Label nameLbl = new Label(item.toString());
+                            Label debtLbl = new Label(String.format("مستحق عليه: %.0f جنيه", total));
+                            debtLbl.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: "
+                                    + (total > 0 ? "#A32D2D" : "#888780") + ";");
+
+                            Region spacer = new Region();
+                            HBox.setHgrow(spacer, Priority.ALWAYS);
+                            HBox row = new HBox(10, nameLbl, spacer, debtLbl);
+                            row.setAlignment(Pos.CENTER_LEFT);
+
+                            setText(null);
+                            setGraphic(row);
+                        }
+                    });
+                    listView.setItems(FXCollections.observableArrayList(warehouses));
+                },
                 error -> listView.setPlaceholder(new Label("حصل خطأ في تحميل المخازن"))
         );
     }
