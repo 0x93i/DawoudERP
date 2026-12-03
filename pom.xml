@@ -75,6 +75,13 @@
                     <archive>
                         <manifest>
                             <mainClass>com.daoud.Main</mainClass>
+                            <!-- من غير السطرين دول، manifest الـ jar مكانش بيقول لجافا
+                                 يدوّر على باقي المكتبات (JavaFX, HikariCP, postgresql, POI)
+                                 فين، فكان بيكرش فورًا بـ NoClassDefFoundError قبل ما أي
+                                 نافذة تظهر خالص — ولإن jpackage بيبني تطبيق من غير console،
+                                 الكراش ده كان بيحصل بصمت تمام من غير أي رسالة تظهر للمستخدم. -->
+                            <addClasspath>true</addClasspath>
+                            <classpathPrefix>libs/</classpathPrefix>
                         </manifest>
                     </archive>
                     <finalName>daoud-app</finalName>
