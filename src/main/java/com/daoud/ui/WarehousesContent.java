@@ -12,7 +12,6 @@ import javafx.scene.layout.*;
 import javafx.stage.Stage;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -105,9 +104,10 @@ public class WarehousesContent {
                     }
                     // الفلوس المستحقة على كل مخزن (ديون موردينه + تكلفة بضاعة
                     // منقولة له من مخازن تانية ولسه مسددهاش) — بتتحمل مع
-                    // القائمة مرة واحدة عشان تتعرض جنب كل مخزن في الليستة.
-                    Map<Integer, WarehouseDAO.WarehouseDebt> debts = new HashMap<>();
-                    for (Warehouse w : warehouses) debts.put(w.getId(), WarehouseDAO.getWarehouseDebt(w.getId()));
+                    // القائمة مرة واحدة بس باستعلامين SQL مجمّعين لكل
+                    // المخازن مع بعض (مش نداية لوحدها لكل مخزن زي الأول،
+                    // ده كان سبب بطء تحميل الصفحة مع زيادة عدد المخازن/الموردين).
+                    Map<Integer, WarehouseDAO.WarehouseDebt> debts = WarehouseDAO.getAllWarehouseDebts();
                     return new Object[]{warehouses, debts};
                 },
                 result -> {

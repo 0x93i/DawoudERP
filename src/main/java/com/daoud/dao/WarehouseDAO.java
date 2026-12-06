@@ -6,7 +6,9 @@ import com.daoud.model.Warehouse;
 
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class WarehouseDAO {
 
@@ -320,20 +322,30 @@ public class WarehouseDAO {
      *     للعرض بس دلوقتي، مديون بيه المخزن المرسِل نفسه (مش عم داود).
      */
     public static WarehouseDebt getWarehouseDebt(int warehouseId) {
-        double supplierDebt = 0;
-        List<Integer> supplierIds = new ArrayList<>();
+        // ملحوظة أداء: الحساب ده كان قبل كده بيعمل استعلام لجلب موردين
+        // المخزن، وبعدين لوب بينادي SupplierDAO.getSupplierBalance لكل
+        // مورد لوحده (كل نداية بتفتح اتصال جديد بالقاعدة) — بالظبط نفس
+        // مشكلة الأداء اللي كانت في CapitalDAO قبل إصلاحها، وبتبقى أبطأ
+        // كل ما عدد موردين المخزن يزيد. اتحول هنا لاستعلام SQL واحد مجمّع
+        // بنفس معادلة SupplierDAO.getSupplierBalance بالظبط (withdrawals +
+        // floor_out - purchases)، بيحسب كل موردين المخزن مع بعض دفعة واحدة.
+        double supplierDebt;
+        String supplierDebtSql = "SELECT COALESCE(SUM(CASE WHEN bal < 0 THEN -bal ELSE 0 END), 0) FROM (" +
+                "  SELECT s.id, " +
+                "    (COALESCE((SELECT SUM(amount) FROM supplier_withdrawals WHERE supplier_id = s.id), 0)" +
+                "   + COALESCE((SELECT SUM(amount) FROM supplier_floor_transactions WHERE supplier_id = s.id AND direction = 'out'), 0))" +
+                "  - COALESCE((SELECT SUM((gross_weight - deduction_kg) * price_per_kg) FROM supplier_transactions WHERE supplier_id = s.id), 0) AS bal" +
+                "  FROM suppliers s" +
+                "  WHERE s.id IN (SELECT supplier_id FROM warehouse_suppliers WHERE warehouse_id = ?)" +
+                ") t";
         try (Connection conn = DatabaseManager_online.getConnection();
-             PreparedStatement stmt = conn.prepareStatement(
-                     "SELECT supplier_id FROM warehouse_suppliers WHERE warehouse_id = ?")) {
+             PreparedStatement stmt = conn.prepareStatement(supplierDebtSql)) {
             stmt.setInt(1, warehouseId);
             ResultSet rs = stmt.executeQuery();
-            while (rs.next()) supplierIds.add(rs.getInt("supplier_id"));
+            supplierDebt = rs.next() ? rs.getDouble(1) : 0;
         } catch (SQLException e) {
             System.err.println("Error: " + e.getMessage());
-        }
-        for (int supplierId : supplierIds) {
-            double balance = SupplierDAO.getSupplierBalance(supplierId);
-            if (balance < 0) supplierDebt += -balance;
+            supplierDebt = 0;
         }
 
         double transferDebt = 0;
@@ -359,6 +371,54 @@ public class WarehouseDAO {
 
     public record WarehouseDebt(double supplierDebt, double transferDebt, List<TransferDebtRow> transferBreakdown) {
         public double total() { return supplierDebt + transferDebt; }
+    }
+
+    /**
+     * نفس حساب getWarehouseDebt لكن لكل المخازن مع بعض دفعة واحدة (استعلامين
+     * SQL بس، مجمّعين بـ GROUP BY) — مستخدمة في شاشة "قائمة المخازن" عشان
+     * نعرض مستحقات كل مخزن جنبه من غير ما نعمل نداية DAO لوحدها لكل مخزن
+     * (كان ده سبب تأخر تحميل صفحة المخازن مع زيادة عدد المخازن/الموردين).
+     * التفصيل (transferBreakdown) مش محسوب هنا (قايمة فاضية) — مطلوب بس في
+     * صفحة تفاصيل المخزن اللي لسه بتنادي getWarehouseDebt العادي لمخزن واحد.
+     */
+    public static Map<Integer, WarehouseDebt> getAllWarehouseDebts() {
+        Map<Integer, Double> supplierDebts = new HashMap<>();
+        String supplierSql = "SELECT ws.warehouse_id, " +
+                "COALESCE(SUM(CASE WHEN b.bal < 0 THEN -b.bal ELSE 0 END), 0) AS supplier_debt " +
+                "FROM warehouse_suppliers ws JOIN (" +
+                "  SELECT s.id, " +
+                "    (COALESCE((SELECT SUM(amount) FROM supplier_withdrawals WHERE supplier_id = s.id), 0)" +
+                "   + COALESCE((SELECT SUM(amount) FROM supplier_floor_transactions WHERE supplier_id = s.id AND direction = 'out'), 0))" +
+                "  - COALESCE((SELECT SUM((gross_weight - deduction_kg) * price_per_kg) FROM supplier_transactions WHERE supplier_id = s.id), 0) AS bal" +
+                "  FROM suppliers s" +
+                ") b ON b.id = ws.supplier_id " +
+                "GROUP BY ws.warehouse_id";
+        Map<Integer, Double> transferDebts = new HashMap<>();
+        String transferSql = "SELECT to_warehouse_id, COALESCE(SUM(landed_total), 0) AS transfer_debt " +
+                "FROM warehouse_transfers GROUP BY to_warehouse_id";
+
+        try (Connection conn = DatabaseManager_online.getConnection()) {
+            try (PreparedStatement stmt = conn.prepareStatement(supplierSql);
+                 ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) supplierDebts.put(rs.getInt("warehouse_id"), rs.getDouble("supplier_debt"));
+            }
+            try (PreparedStatement stmt = conn.prepareStatement(transferSql);
+                 ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) transferDebts.put(rs.getInt("to_warehouse_id"), rs.getDouble("transfer_debt"));
+            }
+        } catch (SQLException e) {
+            System.err.println("Error: " + e.getMessage());
+        }
+
+        Map<Integer, WarehouseDebt> result = new HashMap<>();
+        for (Warehouse w : getAllWarehouses()) {
+            result.put(w.getId(), new WarehouseDebt(
+                    supplierDebts.getOrDefault(w.getId(), 0.0),
+                    transferDebts.getOrDefault(w.getId(), 0.0),
+                    new ArrayList<>()
+            ));
+        }
+        return result;
     }
 
     /**
